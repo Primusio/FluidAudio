@@ -474,8 +474,11 @@ extension VocabularyRescorer {
                             bestSimilarity = max(bestSimilarity, similarity)
                         }
 
-                        // Skip if already exact match to canonical (no replacement needed)
-                        if normalizedPhrase == normalizedCanonical {
+                        // Preserve an existing canonical multi-word term and its neighboring words.
+                        if normalizedPhrase == normalizedCanonical
+                            || (normalizedCanonical.contains(" ")
+                                && " \(normalizedPhrase) ".contains(" \(normalizedCanonical) "))
+                        {
                             continue
                         }
 
