@@ -454,6 +454,20 @@ extension VocabularyRescorer {
         }
     }
 
+    // MARK: - Canonical Preservation
+
+    /// True when a normalized span needs no replacement because it already
+    /// carries the canonical term: either it equals the canonical, or the
+    /// canonical is multi-word and appears as whole words inside the span.
+    /// The second case keeps a correctly transcribed multi-word term together
+    /// with its neighboring words (`Customer Assistant My` stays intact
+    /// instead of collapsing to `Customer Assistant`).
+    static func phrasePreservesCanonical(_ normalizedPhrase: String, normalizedCanonical: String) -> Bool {
+        if normalizedPhrase == normalizedCanonical { return true }
+        return normalizedCanonical.contains(" ")
+            && " \(normalizedPhrase) ".contains(" \(normalizedCanonical) ")
+    }
+
     // MARK: - Word-Centric Algorithm (Experimental)
 
     /// Word-centric constrained CTC rescoring (BK-tree enabled).
@@ -576,9 +590,9 @@ extension VocabularyRescorer {
                     ? normalizedWord
                     : spanIndices.map { normalizedWords[$0] }.joined(separator: " ")
 
-                // Skip if already exact match to canonical (no replacement needed)
+                // Skip if the span already carries the canonical term (no replacement needed)
                 let normalizedCanonical = Self.normalizeForSimilarity(vocabTerm)
-                if normalizedPhrase == normalizedCanonical {
+                if Self.phrasePreservesCanonical(normalizedPhrase, normalizedCanonical: normalizedCanonical) {
                     continue
                 }
 
@@ -785,8 +799,8 @@ extension VocabularyRescorer {
                             }
                         }
 
-                        // Skip if already exact match to canonical (no replacement needed)
-                        if normalizedPhrase == normalizedCanonical {
+                        // Skip if the span already carries the canonical term (no replacement needed)
+                        if Self.phrasePreservesCanonical(normalizedPhrase, normalizedCanonical: normalizedCanonical) {
                             continue
                         }
 
@@ -1159,7 +1173,7 @@ extension VocabularyRescorer {
             // If the TDT phrase already equals the canonical (or an
             // alias), there's nothing to replace.
             let normalizedCanonical = Self.normalizeForSimilarity(vocabTerm)
-            if normalizedPhrase == normalizedCanonical { continue }
+            if Self.phrasePreservesCanonical(normalizedPhrase, normalizedCanonical: normalizedCanonical) { continue }
             if normalizedCurrentSet.contains(normalizedPhrase) { continue }
 
             guard let vocabTokens = term.ctcTokenIds ?? term.tokenIds, !vocabTokens.isEmpty else {
