@@ -331,8 +331,9 @@ extension CtcKeywordSpotter {
             dataType: array.dataType,
             elementCount: array.count
         )
-        guard validSampleCount >= 0 && validSampleCount <= audioSamples.count
-            && validSampleCount <= preLayout.sampleCount
+        guard
+            validSampleCount >= 0 && validSampleCount <= audioSamples.count
+                && validSampleCount <= preLayout.sampleCount
         else {
             throw ASRError.processingFailed(
                 "Invalid CTC audio sample count \(validSampleCount) for capacity \(preLayout.sampleCount) and source count \(audioSamples.count)"
@@ -591,7 +592,8 @@ extension CtcKeywordSpotter {
 
             switch layout.dataType {
             case .float32:
-                let source = baseAddress.bindMemory(to: Float.self, capacity: layout.requiredBytes / MemoryLayout<Float>.stride)
+                let source = baseAddress.bindMemory(
+                    to: Float.self, capacity: layout.requiredBytes / MemoryLayout<Float>.stride)
                 flatLogits.withUnsafeMutableBufferPointer { dst in
                     guard let dstBase = dst.baseAddress else { return }
                     if layout.vocabStride == 1 {
@@ -619,7 +621,8 @@ extension CtcKeywordSpotter {
                     }
                 }
             case .float16:
-                let source = baseAddress.bindMemory(to: UInt16.self, capacity: layout.requiredBytes / MemoryLayout<UInt16>.stride)
+                let source = baseAddress.bindMemory(
+                    to: UInt16.self, capacity: layout.requiredBytes / MemoryLayout<UInt16>.stride)
                 try flatLogits.withUnsafeMutableBufferPointer { dst in
                     guard let dstBase = dst.baseAddress else { return }
                     if layout.vocabStride == 1 {
@@ -780,16 +783,19 @@ extension CtcKeywordSpotter {
         let maxTimeOffset = (timeSteps - 1).multipliedReportingOverflow(by: timeStride)
         let maxVocabOffset = (vocabSize - 1).multipliedReportingOverflow(by: vocabStride)
         guard !maxTimeOffset.overflow && !maxVocabOffset.overflow else {
-            throw ASRError.processingFailed("CTC output stride offset overflow for shape \(shape) and strides \(strides)")
+            throw ASRError.processingFailed(
+                "CTC output stride offset overflow for shape \(shape) and strides \(strides)")
         }
         let maxOffset = maxTimeOffset.partialValue.addingReportingOverflow(maxVocabOffset.partialValue)
         let requiredElements = maxOffset.partialValue.addingReportingOverflow(1)
         guard !maxOffset.overflow && !requiredElements.overflow else {
-            throw ASRError.processingFailed("CTC output element span overflow for shape \(shape) and strides \(strides)")
+            throw ASRError.processingFailed(
+                "CTC output element span overflow for shape \(shape) and strides \(strides)")
         }
         guard batchStride >= requiredElements.partialValue else {
             throw ASRError.processingFailed(
-                "CTC output batch stride \(batchStride) is smaller than required span \(requiredElements.partialValue) for shape \(shape) and strides \(strides)")
+                "CTC output batch stride \(batchStride) is smaller than required span \(requiredElements.partialValue) for shape \(shape) and strides \(strides)"
+            )
         }
 
         let elementBytes = dataType == .float16 ? MemoryLayout<UInt16>.stride : MemoryLayout<Float>.stride

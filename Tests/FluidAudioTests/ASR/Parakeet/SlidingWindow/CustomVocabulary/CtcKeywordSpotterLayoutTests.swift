@@ -15,10 +15,12 @@ final class CtcKeywordSpotterLayoutTests: XCTestCase {
         for dataType in [MLMultiArrayDataType.float16, .float32] {
             for rank in [1, 2] {
                 for capacity in capacities {
-                    let shape: [NSNumber] = rank == 1
+                    let shape: [NSNumber] =
+                        rank == 1
                         ? [NSNumber(value: capacity)]
                         : [1, NSNumber(value: capacity)]
-                    let strides: [NSNumber] = rank == 1
+                    let strides: [NSNumber] =
+                        rank == 1
                         ? [1]
                         : [NSNumber(value: capacity), 1]
 
@@ -112,7 +114,8 @@ final class CtcKeywordSpotterLayoutTests: XCTestCase {
         for badType in [MLMultiArrayDataType.int32, .double] {
             let array = try MLMultiArray(shape: [16], dataType: badType)
             assertProcessingFailed {
-                try CtcKeywordSpotter.writeAudioSamples([Float](repeating: 1, count: 4), into: array, validSampleCount: 4)
+                try CtcKeywordSpotter.writeAudioSamples(
+                    [Float](repeating: 1, count: 4), into: array, validSampleCount: 4)
             }
         }
 
@@ -125,7 +128,8 @@ final class CtcKeywordSpotterLayoutTests: XCTestCase {
         // Unsupported batch dimension (2)
         let badBatch = try MLMultiArray(shape: [2, 16], dataType: .float32)
         assertProcessingFailed {
-            try CtcKeywordSpotter.writeAudioSamples([Float](repeating: 1, count: 4), into: badBatch, validSampleCount: 4)
+            try CtcKeywordSpotter.writeAudioSamples(
+                [Float](repeating: 1, count: 4), into: badBatch, validSampleCount: 4)
         }
 
         // Non-unit sample stride, zero stride, negative stride, and undersized batch stride
@@ -162,7 +166,8 @@ final class CtcKeywordSpotterLayoutTests: XCTestCase {
         // Invalid validSampleCount values (negative, > source, > capacity / 240,001 into 240,000)
         let input = try MLMultiArray(shape: [240_000], dataType: .float16)
         assertProcessingFailed {
-            try CtcKeywordSpotter.writeAudioSamples([Float](repeating: 0.1, count: 4), into: input, validSampleCount: -1)
+            try CtcKeywordSpotter.writeAudioSamples(
+                [Float](repeating: 0.1, count: 4), into: input, validSampleCount: -1)
         }
         assertProcessingFailed {
             try CtcKeywordSpotter.writeAudioSamples([Float](repeating: 0.1, count: 4), into: input, validSampleCount: 5)
@@ -376,7 +381,7 @@ final class CtcKeywordSpotterLayoutTests: XCTestCase {
         if dataType == .float16 {
             let ptr = baseAddress.bindMemory(to: UInt16.self, capacity: count)
             for i in 0..<count {
-                ptr[i] = i.isMultiple(of: 2) ? 0x7E00 : 0xBC00 // NaN and -1.0
+                ptr[i] = i.isMultiple(of: 2) ? 0x7E00 : 0xBC00  // NaN and -1.0
             }
         } else {
             let ptr = baseAddress.bindMemory(to: Float.self, capacity: count)
@@ -455,7 +460,8 @@ final class CtcKeywordSpotterLayoutTests: XCTestCase {
         for t in 0..<timeSteps {
             var logits = [Float](repeating: 0, count: vocabSize)
             for v in 0..<vocabSize {
-                let idx: [NSNumber] = rank == 3
+                let idx: [NSNumber] =
+                    rank == 3
                     ? [0, NSNumber(value: t), NSNumber(value: v)]
                     : [0, NSNumber(value: v), 0, NSNumber(value: t)]
                 logits[v] = ctcOutput[idx].floatValue
