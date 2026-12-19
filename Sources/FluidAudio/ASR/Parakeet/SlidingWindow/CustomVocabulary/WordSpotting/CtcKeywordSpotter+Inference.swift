@@ -1,4 +1,6 @@
+import Accelerate
 import CoreML
+import CoreVideo
 import Foundation
 
 /// CoreML inference pipeline for CTC keyword spotting.
@@ -239,18 +241,54 @@ extension CtcKeywordSpotter {
 
     // MARK: - Audio Preparation
 
+    private struct AudioInputLayout {
+        let dataType: MLMultiArrayDataType
+        let sampleCount: Int
+        let requiredBytes: Int
+    }
+
+    private struct CtcOutputLayout {
+        let dataType: MLMultiArrayDataType
+        let timeSteps: Int
+        let vocabSize: Int
+        let timeStride: Int
+        let vocabStride: Int
+        let requiredBytes: Int
+    }
+
     private func prepareAudioArray(_ audioSamples: [Float]) throws -> (MLMultiArray, Int) {
         let clampedCount = min(audioSamples.count, maxModelSamples)
 
-        // Detect expected input rank from the MelSpectrogram model's 'audio' feature description.
+        // Detect expected input rank and data type from the MelSpectrogram model's 'audio' feature description.
         // Canary-1b-v2 expects rank 1 [samples], parakeet-ctc-0.6b expects rank 2 [1, samples].
         let melModel = models.melSpectrogram
-        let audioDesc = melModel.modelDescription.inputDescriptionsByName["audio"]
-        let expectedRank = audioDesc?.multiArrayConstraint?.shape.count ?? 1
+        guard let audioDesc = melModel.modelDescription.inputDescriptionsByName["audio"],
+            let constraint = audioDesc.multiArrayConstraint
+        else {
+            throw ASRError.processingFailed(
+                "Missing multi-array constraint for 'audio' input in CTC MelSpectrogram model")
+        }
 
-        // Determine data type - prefer float16 if model expects it, otherwise float32
-        let dataType: MLMultiArrayDataType =
-            audioDesc?.multiArrayConstraint?.dataType == .float16 ? .float16 : .float32
+        let expectedRank = constraint.shape.count
+        guard expectedRank == 1 || expectedRank == 2 else {
+            throw ASRError.processingFailed("Unsupported CTC audio input rank: \(constraint.shape)")
+        }
+        if expectedRank == 2 {
+            let batchDim = constraint.shape[0].intValue
+            guard batchDim <= 0 || batchDim == 1 else {
+                throw ASRError.processingFailed("Unsupported CTC audio input batch shape: \(constraint.shape)")
+            }
+        }
+        let sampleDim = constraint.shape[expectedRank - 1].intValue
+        guard sampleDim <= 0 || sampleDim == maxModelSamples else {
+            throw ASRError.processingFailed(
+                "Unsupported CTC audio input sample length \(sampleDim) (expected \(maxModelSamples))")
+        }
+
+        let dataType = constraint.dataType
+        guard dataType == .float16 || dataType == .float32 else {
+            throw ASRError.processingFailed("Unsupported CTC audio input data type: \(dataType.rawValue)")
+        }
 
         let array: MLMultiArray
         if expectedRank == 2 {
@@ -261,10 +299,7 @@ extension CtcKeywordSpotter {
             array = try MLMultiArray(shape: [NSNumber(value: maxModelSamples)], dataType: dataType)
         }
 
-        // Copy actual samples (MLMultiArray is zero-initialized, so padding is implicit).
-        for i in 0..<clampedCount {
-            array[i] = NSNumber(value: audioSamples[i])
-        }
+        try Self.writeAudioSamples(audioSamples, into: array, validSampleCount: clampedCount)
 
         if debugMode {
             let midpoint = clampedCount / 2
@@ -282,6 +317,156 @@ extension CtcKeywordSpotter {
         }
 
         return (array, clampedCount)
+    }
+
+    static func writeAudioSamples(
+        _ audioSamples: [Float],
+        into array: MLMultiArray,
+        validSampleCount: Int
+    ) throws {
+        let shape = array.shape.map(\.intValue)
+        let preLayout = try validateAudioInputLayout(
+            shape: shape,
+            strides: array.strides.map(\.intValue),
+            dataType: array.dataType,
+            elementCount: array.count
+        )
+        guard validSampleCount >= 0 && validSampleCount <= audioSamples.count
+            && validSampleCount <= preLayout.sampleCount
+        else {
+            throw ASRError.processingFailed(
+                "Invalid CTC audio sample count \(validSampleCount) for capacity \(preLayout.sampleCount) and source count \(audioSamples.count)"
+            )
+        }
+        if let pixelBuffer = array.pixelBuffer {
+            let availableBytes = CVPixelBufferGetDataSize(pixelBuffer)
+            guard availableBytes >= preLayout.requiredBytes else {
+                throw ASRError.processingFailed(
+                    "CTC audio input pixel buffer is too small (\(availableBytes) < \(preLayout.requiredBytes) bytes)")
+            }
+        }
+        guard preLayout.sampleCount > 0 else {
+            return
+        }
+
+        try array.withUnsafeMutableBytes { rawBuffer, actualStrides in
+            let layout = try validateAudioInputLayout(
+                shape: shape,
+                strides: actualStrides,
+                dataType: array.dataType,
+                elementCount: array.count
+            )
+            guard rawBuffer.count >= layout.requiredBytes, let baseAddress = rawBuffer.baseAddress else {
+                throw ASRError.processingFailed(
+                    "CTC audio input buffer is too small (\(rawBuffer.count) < \(layout.requiredBytes) bytes)")
+            }
+            let tailCount = layout.sampleCount - validSampleCount
+            switch layout.dataType {
+            case .float32:
+                let destination = baseAddress.bindMemory(to: Float.self, capacity: layout.sampleCount)
+                if validSampleCount > 0 {
+                    audioSamples.withUnsafeBufferPointer { source in
+                        guard let sourceBase = source.baseAddress else { return }
+                        destination.update(from: sourceBase, count: validSampleCount)
+                    }
+                }
+                if tailCount > 0 {
+                    (destination + validSampleCount).update(repeating: 0, count: tailCount)
+                }
+            case .float16:
+                let destination = baseAddress.bindMemory(to: UInt16.self, capacity: layout.sampleCount)
+                if validSampleCount > 0 {
+                    try audioSamples.withUnsafeBufferPointer { source in
+                        guard let sourceBase = source.baseAddress else { return }
+                        var sourceBuffer = vImage_Buffer(
+                            data: UnsafeMutableRawPointer(mutating: sourceBase),
+                            height: 1,
+                            width: vImagePixelCount(validSampleCount),
+                            rowBytes: validSampleCount * MemoryLayout<Float>.stride
+                        )
+                        var destBuffer = vImage_Buffer(
+                            data: UnsafeMutableRawPointer(destination),
+                            height: 1,
+                            width: vImagePixelCount(validSampleCount),
+                            rowBytes: validSampleCount * MemoryLayout<UInt16>.stride
+                        )
+                        let error = vImageConvert_PlanarFtoPlanar16F(&sourceBuffer, &destBuffer, 0)
+                        guard error == kvImageNoError else {
+                            throw ASRError.processingFailed(
+                                "Failed to convert CTC audio input samples to Float16 (vImage error \(error))")
+                        }
+                    }
+                }
+                if tailCount > 0 {
+                    (destination + validSampleCount).update(repeating: 0, count: tailCount)
+                }
+            default:
+                throw ASRError.processingFailed("Unsupported CTC audio input data type: \(layout.dataType.rawValue)")
+            }
+        }
+    }
+
+    private static func validateAudioInputLayout(
+        shape: [Int],
+        strides: [Int],
+        dataType: MLMultiArrayDataType,
+        elementCount: Int
+    ) throws -> AudioInputLayout {
+        guard dataType == .float16 || dataType == .float32 else {
+            throw ASRError.processingFailed("Unsupported CTC audio input data type: \(dataType.rawValue)")
+        }
+        guard shape.count == strides.count else {
+            throw ASRError.processingFailed("CTC audio input shape/stride rank mismatch: \(shape) vs \(strides)")
+        }
+        guard shape.count == 1 || shape.count == 2 else {
+            throw ASRError.processingFailed("Unsupported CTC audio input rank: \(shape)")
+        }
+        guard strides.allSatisfy({ $0 >= 0 }) else {
+            throw ASRError.processingFailed("Negative CTC audio input stride: \(strides)")
+        }
+
+        let sampleCount: Int
+        let sampleStride: Int
+        if shape.count == 1 {
+            sampleCount = shape[0]
+            sampleStride = strides[0]
+        } else {
+            guard shape[0] == 1 else {
+                throw ASRError.processingFailed("Unsupported CTC audio input batch shape: \(shape)")
+            }
+            sampleCount = shape[1]
+            sampleStride = strides[1]
+            guard sampleCount >= 0 && strides[0] >= sampleCount else {
+                throw ASRError.processingFailed(
+                    "Invalid CTC audio input batch stride \(strides[0]) for shape \(shape)")
+            }
+        }
+
+        guard sampleCount >= 0 else {
+            throw ASRError.processingFailed("Negative CTC audio input dimension: \(shape)")
+        }
+        if sampleCount > 0 {
+            guard sampleStride == 1 else {
+                throw ASRError.processingFailed(
+                    "Unsupported CTC audio input sample stride \(sampleStride) for shape \(shape)")
+            }
+            guard elementCount >= sampleCount else {
+                throw ASRError.processingFailed(
+                    "CTC audio input element count \(elementCount) is smaller than sample count \(sampleCount)")
+            }
+        }
+
+        let elementBytes = dataType == .float16 ? MemoryLayout<UInt16>.stride : MemoryLayout<Float>.stride
+        let requiredBytes = sampleCount.multipliedReportingOverflow(by: elementBytes)
+        guard !requiredBytes.overflow else {
+            throw ASRError.processingFailed("CTC audio input byte size overflow for shape \(shape)")
+        }
+
+        return AudioInputLayout(
+            dataType: dataType,
+            sampleCount: sampleCount,
+            requiredBytes: requiredBytes.partialValue
+        )
     }
 
     private func makeAudioFeatureProvider(array: MLMultiArray, length: Int) throws -> MLFeatureProvider {
@@ -327,59 +512,303 @@ extension CtcKeywordSpotter {
         temperature: Float = 1.0,
         blankBias: Float = 0.0
     ) throws -> [[Float]] {
-        let rank = ctcOutput.shape.count
-        guard rank == 3 || rank == 4 else {
-            throw ASRError.processingFailed("Unexpected CTC output rank: \(ctcOutput.shape)")
-        }
+        try Self.makeLogProbs(
+            from: ctcOutput,
+            blankId: blankId,
+            temperature: temperature,
+            blankBias: blankBias
+        )
+    }
 
-        let vocabSize: Int
-        let timeSteps: Int
-        let indexBuilder: (Int, Int) -> [NSNumber]
-
-        if rank == 3 {
-            // Expected shape: [1, timeSteps, vocabSize]
-            timeSteps = ctcOutput.shape[1].intValue
-            vocabSize = ctcOutput.shape[2].intValue
-            indexBuilder = { t, v in [0, t, v].map { NSNumber(value: $0) } }
-        } else {
-            // Expected shape: [1, vocabSize, 1, timeSteps]
-            vocabSize = ctcOutput.shape[1].intValue
-            timeSteps = ctcOutput.shape[3].intValue
-            indexBuilder = { t, v in [0, v, 0, t].map { NSNumber(value: $0) } }
-        }
-
-        if vocabSize <= 0 || timeSteps <= 0 {
+    static func makeLogProbs(
+        from ctcOutput: MLMultiArray,
+        blankId: Int,
+        temperature: Float = 1.0,
+        blankBias: Float = 0.0
+    ) throws -> [[Float]] {
+        let shape = ctcOutput.shape.map(\.intValue)
+        let preLayout = try validateOutputLayout(
+            shape: shape,
+            strides: ctcOutput.strides.map(\.intValue),
+            dataType: ctcOutput.dataType
+        )
+        if preLayout.vocabSize == 0 || preLayout.timeSteps == 0 {
             return []
         }
+        if let pixelBuffer = ctcOutput.pixelBuffer {
+            let availableBytes = CVPixelBufferGetDataSize(pixelBuffer)
+            guard availableBytes >= preLayout.requiredBytes else {
+                throw ASRError.processingFailed(
+                    "CTC output pixel buffer is too small (\(availableBytes) < \(preLayout.requiredBytes) bytes)")
+            }
+        }
 
-        var logProbs: [[Float]] = Array(
-            repeating: Array(repeating: 0, count: vocabSize),
-            count: timeSteps
-        )
+        let flatLogits = try readLogits(from: ctcOutput, shape: shape)
+        let timeSteps = preLayout.timeSteps
+        let vocabSize = preLayout.vocabSize
 
-        // Iterate over time/vocab dimensions, read logits or log-probabilities.
-        // Apply log-softmax per frame when needed.
+        var logProbs: [[Float]] = Array(repeating: [], count: timeSteps)
+        var frameLogits = [Float](repeating: 0, count: vocabSize)
+
         for t in 0..<timeSteps {
-            var logits = [Float](repeating: 0, count: vocabSize)
-
-            for v in 0..<vocabSize {
-                logits[v] = ctcOutput[indexBuilder(t, v)].floatValue
+            let frameOffset = t * vocabSize
+            frameLogits.withUnsafeMutableBufferPointer { dst in
+                flatLogits.withUnsafeBufferPointer { src in
+                    guard let dstBase = dst.baseAddress, let srcBase = src.baseAddress else { return }
+                    dstBase.update(from: srcBase + frameOffset, count: vocabSize)
+                }
             }
 
-            var row = logSoftmax(logits, temperature: temperature)
-
-            // Apply blank bias: subtract from blank token log prob to penalize it
-            if blankBias != 0.0 && blankId < row.count {
+            var row = logSoftmax(frameLogits, temperature: temperature)
+            if blankBias != 0.0 && blankId >= 0 && blankId < row.count {
                 row[blankId] -= blankBias
             }
-
             logProbs[t] = row
         }
 
         return logProbs
     }
 
-    private func logSoftmax(_ logits: [Float], temperature: Float = 1.0) -> [Float] {
+    private static func readLogits(from ctcOutput: MLMultiArray, shape: [Int]) throws -> [Float] {
+        try ctcOutput.withUnsafeBytes { rawBuffer in
+            let layout = try validateOutputLayout(
+                shape: shape,
+                strides: ctcOutput.strides.map(\.intValue),
+                dataType: ctcOutput.dataType
+            )
+            let timeSteps = layout.timeSteps
+            let vocabSize = layout.vocabSize
+            let totalCount = timeSteps * vocabSize
+            var flatLogits = [Float](repeating: 0, count: totalCount)
+
+            guard totalCount > 0 else {
+                return flatLogits
+            }
+            guard rawBuffer.count >= layout.requiredBytes, let baseAddress = rawBuffer.baseAddress else {
+                throw ASRError.processingFailed(
+                    "CTC output buffer is too small (\(rawBuffer.count) < \(layout.requiredBytes) bytes)")
+            }
+
+            switch layout.dataType {
+            case .float32:
+                let source = baseAddress.bindMemory(to: Float.self, capacity: layout.requiredBytes / MemoryLayout<Float>.stride)
+                flatLogits.withUnsafeMutableBufferPointer { dst in
+                    guard let dstBase = dst.baseAddress else { return }
+                    if layout.vocabStride == 1 {
+                        for t in 0..<timeSteps {
+                            (dstBase + t * vocabSize).update(
+                                from: source + t * layout.timeStride,
+                                count: vocabSize
+                            )
+                        }
+                    } else if layout.timeStride == 1 {
+                        for v in 0..<vocabSize {
+                            let vocabRow = source + v * layout.vocabStride
+                            for t in 0..<timeSteps {
+                                dstBase[t * vocabSize + v] = vocabRow[t]
+                            }
+                        }
+                    } else {
+                        for t in 0..<timeSteps {
+                            let timeBase = t * layout.timeStride
+                            let dstRow = dstBase + t * vocabSize
+                            for v in 0..<vocabSize {
+                                dstRow[v] = source[timeBase + v * layout.vocabStride]
+                            }
+                        }
+                    }
+                }
+            case .float16:
+                let source = baseAddress.bindMemory(to: UInt16.self, capacity: layout.requiredBytes / MemoryLayout<UInt16>.stride)
+                try flatLogits.withUnsafeMutableBufferPointer { dst in
+                    guard let dstBase = dst.baseAddress else { return }
+                    if layout.vocabStride == 1 {
+                        for t in 0..<timeSteps {
+                            try convertFloat16Row(
+                                source: source + t * layout.timeStride,
+                                destination: dstBase + t * vocabSize,
+                                count: vocabSize
+                            )
+                        }
+                    } else if layout.timeStride == 1 {
+                        var rowBuffer = [Float](repeating: 0, count: timeSteps)
+                        try rowBuffer.withUnsafeMutableBufferPointer { row in
+                            guard let rowBase = row.baseAddress else { return }
+                            for v in 0..<vocabSize {
+                                try convertFloat16Row(
+                                    source: source + v * layout.vocabStride,
+                                    destination: rowBase,
+                                    count: timeSteps
+                                )
+                                for t in 0..<timeSteps {
+                                    dstBase[t * vocabSize + v] = rowBase[t]
+                                }
+                            }
+                        }
+                    } else {
+                        for t in 0..<timeSteps {
+                            let timeBase = t * layout.timeStride
+                            let dstRow = dstBase + t * vocabSize
+                            for v in 0..<vocabSize {
+                                dstRow[v] = try convertFloat16Scalar(source[timeBase + v * layout.vocabStride])
+                            }
+                        }
+                    }
+                }
+            default:
+                throw ASRError.processingFailed("Unsupported CTC output data type: \(layout.dataType.rawValue)")
+            }
+
+            return flatLogits
+        }
+    }
+
+    private static func convertFloat16Row(
+        source: UnsafePointer<UInt16>,
+        destination: UnsafeMutablePointer<Float>,
+        count: Int
+    ) throws {
+        var sourceBuffer = vImage_Buffer(
+            data: UnsafeMutableRawPointer(mutating: source),
+            height: 1,
+            width: vImagePixelCount(count),
+            rowBytes: count * MemoryLayout<UInt16>.stride
+        )
+        var destBuffer = vImage_Buffer(
+            data: UnsafeMutableRawPointer(destination),
+            height: 1,
+            width: vImagePixelCount(count),
+            rowBytes: count * MemoryLayout<Float>.stride
+        )
+        let error = vImageConvert_Planar16FtoPlanarF(&sourceBuffer, &destBuffer, 0)
+        guard error == kvImageNoError else {
+            throw ASRError.processingFailed(
+                "Failed to convert CTC output logits from Float16 (vImage error \(error))")
+        }
+    }
+
+    private static func convertFloat16Scalar(_ bits: UInt16) throws -> Float {
+        #if arch(arm64)
+        return Float(Float16(bitPattern: bits))
+        #else
+        var value = bits
+        var output: Float = 0
+        try convertFloat16Row(source: &value, destination: &output, count: 1)
+        return output
+        #endif
+    }
+
+    private static func validateOutputLayout(
+        shape: [Int],
+        strides: [Int],
+        dataType: MLMultiArrayDataType
+    ) throws -> CtcOutputLayout {
+        guard dataType == .float16 || dataType == .float32 else {
+            throw ASRError.processingFailed("Unsupported CTC output data type: \(dataType.rawValue)")
+        }
+        guard shape.count == strides.count else {
+            throw ASRError.processingFailed("CTC output shape/stride rank mismatch: \(shape) vs \(strides)")
+        }
+        guard shape.count == 3 || shape.count == 4 else {
+            throw ASRError.processingFailed("Unexpected CTC output rank: \(shape)")
+        }
+        guard strides.allSatisfy({ $0 >= 0 }) else {
+            throw ASRError.processingFailed("Negative CTC output stride: \(strides)")
+        }
+
+        let batchStride: Int
+        let timeSteps: Int
+        let vocabSize: Int
+        let timeStride: Int
+        let vocabStride: Int
+        if shape.count == 3 {
+            // Expected shape: [1, timeSteps, vocabSize]
+            guard shape[0] == 1 else {
+                throw ASRError.processingFailed("Unsupported CTC output batch shape: \(shape)")
+            }
+            batchStride = strides[0]
+            timeSteps = shape[1]
+            vocabSize = shape[2]
+            timeStride = strides[1]
+            vocabStride = strides[2]
+        } else {
+            // Expected shape: [1, vocabSize, 1, timeSteps]
+            guard shape[0] == 1 && shape[2] == 1 else {
+                throw ASRError.processingFailed("Unsupported CTC output shape: \(shape)")
+            }
+            batchStride = strides[0]
+            vocabSize = shape[1]
+            timeSteps = shape[3]
+            vocabStride = strides[1]
+            timeStride = strides[3]
+        }
+
+        guard timeSteps >= 0 && vocabSize >= 0 else {
+            throw ASRError.processingFailed("Negative CTC output dimension: \(shape)")
+        }
+        if timeSteps == 0 || vocabSize == 0 {
+            return CtcOutputLayout(
+                dataType: dataType,
+                timeSteps: timeSteps,
+                vocabSize: vocabSize,
+                timeStride: timeStride,
+                vocabStride: vocabStride,
+                requiredBytes: 0
+            )
+        }
+
+        if timeSteps > 1 && timeStride <= 0 {
+            throw ASRError.processingFailed(
+                "Invalid CTC output time stride \(timeStride) for shape \(shape) and strides \(strides)")
+        }
+        if vocabSize > 1 && vocabStride <= 0 {
+            throw ASRError.processingFailed(
+                "Invalid CTC output vocabulary stride \(vocabStride) for shape \(shape) and strides \(strides)")
+        }
+        if timeSteps > 1 && vocabSize > 1 {
+            let timeSpan = timeSteps.multipliedReportingOverflow(by: timeStride)
+            let vocabSpan = vocabSize.multipliedReportingOverflow(by: vocabStride)
+            let nonOverlapping =
+                (!vocabSpan.overflow && timeStride >= vocabSpan.partialValue)
+                || (!timeSpan.overflow && vocabStride >= timeSpan.partialValue)
+            guard nonOverlapping else {
+                throw ASRError.processingFailed(
+                    "Overlapping CTC output strides \(strides) for shape \(shape)")
+            }
+        }
+
+        let maxTimeOffset = (timeSteps - 1).multipliedReportingOverflow(by: timeStride)
+        let maxVocabOffset = (vocabSize - 1).multipliedReportingOverflow(by: vocabStride)
+        guard !maxTimeOffset.overflow && !maxVocabOffset.overflow else {
+            throw ASRError.processingFailed("CTC output stride offset overflow for shape \(shape) and strides \(strides)")
+        }
+        let maxOffset = maxTimeOffset.partialValue.addingReportingOverflow(maxVocabOffset.partialValue)
+        let requiredElements = maxOffset.partialValue.addingReportingOverflow(1)
+        guard !maxOffset.overflow && !requiredElements.overflow else {
+            throw ASRError.processingFailed("CTC output element span overflow for shape \(shape) and strides \(strides)")
+        }
+        guard batchStride >= requiredElements.partialValue else {
+            throw ASRError.processingFailed(
+                "CTC output batch stride \(batchStride) is smaller than required span \(requiredElements.partialValue) for shape \(shape) and strides \(strides)")
+        }
+
+        let elementBytes = dataType == .float16 ? MemoryLayout<UInt16>.stride : MemoryLayout<Float>.stride
+        let requiredBytes = requiredElements.partialValue.multipliedReportingOverflow(by: elementBytes)
+        guard !requiredBytes.overflow else {
+            throw ASRError.processingFailed("CTC output byte span overflow for shape \(shape) and strides \(strides)")
+        }
+
+        return CtcOutputLayout(
+            dataType: dataType,
+            timeSteps: timeSteps,
+            vocabSize: vocabSize,
+            timeStride: timeStride,
+            vocabStride: vocabStride,
+            requiredBytes: requiredBytes.partialValue
+        )
+    }
+
+    private static func logSoftmax(_ logits: [Float], temperature: Float = 1.0) -> [Float] {
         guard !logits.isEmpty else { return [] }
 
         // Apply temperature scaling: divide logits by temperature before softmax
