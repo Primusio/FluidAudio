@@ -273,7 +273,7 @@ final class CtcKeywordSpotterLayoutTests: XCTestCase {
                     for t in 0..<testCase.timeSteps {
                         for v in 0..<testCase.vocabSize {
                             let offset = t * testCase.timeStride + v * testCase.vocabStride
-                            let value = Float(((t * 31 + v * 17) % 97) - 48) * 0.25
+                            let value = makeLogit(time: t, vocab: v)
                             writeScalar(value, into: baseAddress, at: offset, dataType: dataType)
                         }
                     }
@@ -368,9 +368,29 @@ final class CtcKeywordSpotterLayoutTests: XCTestCase {
     // MARK: - Helpers
 
     private func makeSamples(count: Int) -> [Float] {
-        (0..<count).map { index in
-            Float((index % 511) - 255) / 256.0
+        let edgeValues: [Float] = [
+            -0.0, 0.0, 1.0 / 3.0, -1.0 / 7.0, 3.0e-5, -5.96e-8, 0.00097751617,
+        ]
+        return (0..<count).map { index in
+            if index < edgeValues.count {
+                return edgeValues[index]
+            }
+            return Float((index % 511) - 255) / 257.0
         }
+    }
+
+    private func makeLogit(time: Int, vocab: Int) -> Float {
+        if time == 0 {
+            switch vocab {
+            case 0: return -0.0
+            case 1: return 1.0 / 3.0
+            case 2: return -1.0 / 7.0
+            case 3: return 3.0e-5  // Float16 subnormal
+            case 4: return 0.00097751617  // rounding tie case
+            default: break
+            }
+        }
+        return Float(((time * 31 + vocab * 17) % 97) - 48) * (1.0 / 3.0)
     }
 
     private func elementByteSize(for dataType: MLMultiArrayDataType) -> Int {

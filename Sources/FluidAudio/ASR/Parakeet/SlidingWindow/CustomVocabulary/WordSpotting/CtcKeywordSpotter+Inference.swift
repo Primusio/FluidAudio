@@ -580,15 +580,14 @@ extension CtcKeywordSpotter {
             let timeSteps = layout.timeSteps
             let vocabSize = layout.vocabSize
             let totalCount = timeSteps * vocabSize
-            var flatLogits = [Float](repeating: 0, count: totalCount)
-
             guard totalCount > 0 else {
-                return flatLogits
+                return []
             }
             guard rawBuffer.count >= layout.requiredBytes, let baseAddress = rawBuffer.baseAddress else {
                 throw ASRError.processingFailed(
                     "CTC output buffer is too small (\(rawBuffer.count) < \(layout.requiredBytes) bytes)")
             }
+            var flatLogits = [Float](repeating: 0, count: totalCount)
 
             switch layout.dataType {
             case .float32:
